@@ -1,0 +1,7 @@
+# Ignore everything
+*
+
+# But DO NOT ignore these:
+!.gitignore
+!*.py
+!*.txt
