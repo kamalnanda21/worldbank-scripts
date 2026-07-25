@@ -1,4 +1,5 @@
 import os
+import sys
 import pandas as pd
 import requests
 from io import BytesIO
@@ -8,9 +9,12 @@ from typing import Dict, List, Optional
 from datetime import datetime
 from project_list_active_pipeline import fetch_worldbank_projects
 from document_list_latest_document import fetch_project_documents
-from run_worldbank_pipeline import get_output_directory
+from run_worldbank_pipeline import get_output_directory, get_run_date, progress_file
 import concurrent.futures
 import wordninja
+
+import http_client
+import disk_cache
 
 # Constants (add these to existing constants)
 DATA_CACHE_DIR = "data_cache"
@@ -18,14 +22,22 @@ PROJECTS_FILE = os.path.join(DATA_CACHE_DIR, "all_projects.json")
 DOCUMENTS_FILE = os.path.join(DATA_CACHE_DIR, "all_documents.json")
 
 # Constants
-current_date = datetime.now().strftime("%d%m%Y")
+current_date = get_run_date()
 output_dir = get_output_directory()
 OUTPUT_CSV = os.path.join(output_dir, f"pending_implementation_records_{current_date}.csv")
-PROGRESS_FILE = "pp_extraction_progress.json"
+# Run-dated so a new day never inherits yesterday's "already processed" list.
+PROGRESS_FILE = progress_file("pp_extraction_progress")
+FAILED_FILE = progress_file("pp_extraction_failed")
 PDF_CACHE_DIR = "pp_pdf_cache"
 
 PDF_CACHE_EXPIRY = 86400 * 7  # 7 days in seconds
-MAX_PDF_SIZE = 50 * 1024 * 1024  # 50MB in bytes
+
+# No size limit: large procurement plans are exactly the ones carrying the most
+# records (one 93MB / 3,042-page plan alone holds hundreds), so skipping them
+# silently drops real data. Set PP_MAX_PDF_MB to re-introduce a cap if a
+# pathological file ever needs excluding.
+_max_mb = os.environ.get("PP_MAX_PDF_MB")
+MAX_PDF_SIZE = int(float(_max_mb) * 1024 * 1024) if _max_mb else None
 
 # Update CSV_COLUMNS to include timeline columns
 INTERNAL_COLUMNS = [
@@ -100,51 +112,49 @@ COLUMN_MAPPING = {
 }
 
 # Batch processing constants
-BATCH_SIZE = 10  # Number of projects to process in a batch
-MAX_WORKERS = 5  # Maximum number of concurrent workers for PDF processing
+# Progress is checkpointed every BATCH_SIZE completed projects (there are no
+# processing batches anymore - all PDFs share one pool).
+BATCH_SIZE = 100
+MAX_WORKERS = 12  # Retained for compatibility with any external caller
 
-import hashlib
-import pickle
+# PDF work is a download (I/O) followed by a pdfplumber parse, and that parse is
+# CPU-bound pure Python. Threads cannot run it in parallel because of the GIL -
+# a full run measured 100% of exactly one core - so parsing is spread across
+# worker *processes* instead. Overridable via PP_PARSE_WORKERS.
+def _default_parse_workers():
+    try:
+        cores = os.cpu_count() or 4
+    except NotImplementedError:
+        cores = 4
+    # Leave headroom for the OS; more than 8 gives little back on this workload.
+    return max(2, min(8, cores - 2))
+
+
+PARSE_WORKERS = int(os.environ.get("PP_PARSE_WORKERS") or _default_parse_workers())
+
+# Failed projects are retried automatically at the end of the run, before it is
+# reported complete. Anything still failing after these rounds is a genuine
+# problem (a removed PDF, a malformed file) rather than a network blip.
+FINAL_RETRY_ROUNDS = 2
+RETRY_BACKOFF = 5  # seconds, multiplied by the round number
+
 import time
 
 def get_cache_key(pdf_url):
     """Generate a unique cache key for a PDF URL"""
-    return hashlib.md5(pdf_url.encode()).hexdigest()
+    return disk_cache.cache_key(pdf_url)
 
 def setup_cache():
     """Create cache directory if it doesn't exist"""
-    os.makedirs(PDF_CACHE_DIR, exist_ok=True)
+    disk_cache.setup(PDF_CACHE_DIR)
 
 def get_cached_results(pdf_url):
     """Try to get cached results for a PDF URL"""
-    cache_key = get_cache_key(pdf_url)
-    cache_file = os.path.join(PDF_CACHE_DIR, f"{cache_key}.pkl")
-    
-    # Check if cache file exists and is not expired
-    if os.path.exists(cache_file):
-        file_age = time.time() - os.path.getmtime(cache_file)
-        if file_age < PDF_CACHE_EXPIRY:
-            try:
-                with open(cache_file, 'rb') as f:
-                    return pickle.load(f)
-            except Exception as e:
-                print(f"Error reading cache for {pdf_url}: {e}")
-    
-    return None
+    return disk_cache.load(PDF_CACHE_DIR, pdf_url, expiry=PDF_CACHE_EXPIRY)
 
 def save_to_cache(pdf_url, results):
     """Save results to cache"""
-    if results is None:
-        return
-        
-    cache_key = get_cache_key(pdf_url)
-    cache_file = os.path.join(PDF_CACHE_DIR, f"{cache_key}.pkl")
-    
-    try:
-        with open(cache_file, 'wb') as f:
-            pickle.dump(results, f)
-    except Exception as e:
-        print(f"Error saving to cache for {pdf_url}: {e}")
+    disk_cache.save(PDF_CACHE_DIR, pdf_url, results)
 
 def format_date(date_str: str) -> str:
     """Convert ISO date (e.g. '2025-02-05T00:00:00Z') to 'M/D/YYYY' format."""
@@ -294,30 +304,39 @@ def extract_consulting_firms_table(pdf_url: str) -> Optional[List[Dict]]:
     print(f"Processing PDF: {pdf_url}")
 
     try:
-        # Get the file size before downloading the entire content
-        response = requests.head(pdf_url)
-        if 'content-length' in response.headers:
-            file_size = int(response.headers['content-length'])
-            if file_size > MAX_PDF_SIZE:
-                print(f"Skipping large PDF: {pdf_url}, size: {file_size/(1024*1024):.2f}MB (exceeds {MAX_PDF_SIZE/(1024*1024)}MB limit)")
-                return None
-            
-        # If size is acceptable or couldn't be determined, proceed with download
-        response = requests.get(pdf_url)
-        response.raise_for_status()
+        # Single streaming download with retry, timeout and a size cap enforced
+        # as bytes arrive. The previous requests.head() check was useless: the
+        # URL 302-redirects, so it always read content-length 143 from the
+        # redirect body and the 50MB guard could never fire.
+        content = http_client.download(
+            pdf_url, timeout=http_client.PDF_TIMEOUT, max_bytes=MAX_PDF_SIZE
+        )
+        if content is None:
+            # Only reachable when PP_MAX_PDF_MB is set; by default there is no cap.
+            print(f"Skipping large PDF: {pdf_url} (exceeds {MAX_PDF_SIZE/(1024*1024):.0f}MB limit)")
+            save_to_cache(pdf_url, [])
+            return []
+
         pending_rows = []
         in_consulting_firms_section = False
         current_headers = None
-        
-        with pdfplumber.open(BytesIO(response.content)) as pdf:
+
+        with pdfplumber.open(BytesIO(content)) as pdf:
             for page in pdf.pages:
                 tables = page.extract_tables()
+                # pdfplumber caches every parsed object per page. On a
+                # 3,000-page plan that grows without bound, so release each
+                # page once its tables have been read.
+                page.flush_cache()
                 for table in tables:
                     if not table or len(table) < 2:
                         continue
                     
                     df = pd.DataFrame(table)
-                    df = df.applymap(lambda x: sanitize_string(x) if x is not None else x)
+                    # DataFrame.applymap is deprecated in pandas 2.1+; .map is
+                    # the elementwise equivalent.
+                    _elementwise = getattr(df, "map", None) or df.applymap
+                    df = _elementwise(lambda x: sanitize_string(x) if x is not None else x)
                     
                     # Check for section start
                     first_row = df.iloc[0].tolist()
@@ -375,6 +394,14 @@ def extract_consulting_firms_table(pdf_url: str) -> Optional[List[Dict]]:
                     
                     # Rename columns using the mapping
                     data = data.rename(columns=header_mapping)
+
+                    # Some PDFs produce two columns that map to the same field
+                    # (e.g. a split/merged header cell). Duplicate names make
+                    # data[key] and row[key] return a Series instead of a
+                    # scalar, which blows up with "The truth value of a Series
+                    # is ambiguous" and loses the whole document. Keep the
+                    # first occurrence of each column.
+                    data = data.loc[:, ~data.columns.duplicated()]
                     
                     # Filter for pending implementation status
                     if "process_status" in data.columns:
@@ -382,7 +409,14 @@ def extract_consulting_firms_table(pdf_url: str) -> Optional[List[Dict]]:
                         # New approach: First fix the text with wordninja for more reliable matching
                         data["process_status_fixed"] = data["process_status"].apply(
                             lambda x: fix_distorted_text(x) if isinstance(x, str) else x)
-                        mask = data["process_status_fixed"].str.lower().str.contains("pending implementation")
+                        # na=False is required: without it, empty/NaN cells make
+                        # str.contains return NaN, the mask stops being boolean,
+                        # and the whole PDF fails with "Cannot mask with
+                        # non-boolean array containing NA / NaN values" - losing
+                        # every row in that document.
+                        mask = data["process_status_fixed"].str.lower().str.contains(
+                            "pending implementation", na=False
+                        )
                         filtered_data = data[mask].copy()
                         
                         if not filtered_data.empty:
@@ -468,171 +502,240 @@ def save_progress(progress: Dict, filename: str = PROGRESS_FILE):
         print(f"Warning: Could not save progress - file {filename} is in use. Continuing execution...")
         # Just continue without saving progress this time
 
-def process_pdf_document(doc, project_id, project_name, csv_path):
+
+def _extract_doc_task(task):
+    """
+    Worker: download and parse one procurement-plan PDF.
+
+    Runs in a separate process (see PARSE_WORKERS) because pdfplumber parsing
+    is CPU-bound Python and the GIL prevents threads from parallelising it.
+    Must stay a module-level function so it can be pickled to the workers.
+
+    Returns (project_id, rows, ok).
+    """
+    doc, project_id, project_name = task
+    pdf_url = doc.get('pdfurl')
+    if not pdf_url:
+        return project_id, [], True
+
+    rows = extract_consulting_firms_table(pdf_url)
+
+    # None means the download/parse failed; [] means no matching rows.
+    if rows is None:
+        return project_id, [], False
+
+    for row in rows:
+        row.update({
+            COLUMN_MAPPING['project_id']: project_id,
+            COLUMN_MAPPING['project_name']: project_name,
+            COLUMN_MAPPING['doc_id']: doc.get('id', ''),
+            COLUMN_MAPPING['doc_date']: format_date(doc.get('docdt', '')),
+            COLUMN_MAPPING['pdf_url']: pdf_url
+        })
+    return project_id, rows, True
+
+
+def process_pdf_document(doc, project_id, project_name, csv_path=None):
     """
     Process a single PDF document and extract data.
+    Kept for direct/standalone use; returns (rows, ok).
     """
-    pdf_url = doc['pdfurl']
-    if not pdf_url:
-        return []
-    
-    print(f"Extracting data from {pdf_url}")
-    pending_rows = extract_consulting_firms_table(pdf_url)
-    if pending_rows:
-        for row in pending_rows:
-            row.update({
-                COLUMN_MAPPING['project_id']: project_id,
-                COLUMN_MAPPING['project_name']: project_name,
-                COLUMN_MAPPING['doc_id']: doc['id'],
-                COLUMN_MAPPING['doc_date']: format_date(doc['docdt']),
-                COLUMN_MAPPING['pdf_url']: pdf_url
-            })
-        return pending_rows
-    return []
+    _, rows, ok = _extract_doc_task((doc, project_id, project_name))
+    return rows, ok
 
-def process_project(project, csv_path, lock):
+
+def process_all(projects_to_process, all_documents, csv_path, progress,
+                failed_ids, executor, checkpoint_every=BATCH_SIZE):
     """
-    Process a single project, fetching its documents and extracting data.
+    Process every project's procurement-plan PDFs through ONE shared pool,
+    with no per-batch barrier.
+
+    Every PDF is submitted up front, so a worker that finishes early immediately
+    pulls the next PDF instead of idling at a batch boundary, and a very large
+    PDF starts near the beginning and parses alongside all the others rather
+    than being tacked on at the end. This makes the wall-clock independent of
+    where big PDFs happen to fall in the project list.
+
+    A project is recorded as processed only once ALL of its PDFs have completed
+    successfully; if any of them fail it goes to failed_ids for retry. Progress
+    is checkpointed every `checkpoint_every` completed projects so a crash can
+    still resume.
     """
-    project_id = project['id']
-    project_name = project['name']
-    print(f"Processing project: {project_id}")
-    
+    # Per-project accounting: how many PDFs are still outstanding, and whether
+    # every one seen so far succeeded.
+    remaining = {}
+    status = {}
+    tasks = []
+    for project in projects_to_process:
+        pid = project['id']
+        status[pid] = True
+        project_docs = all_documents.get(pid) or {}
+        pp_docs = [d for d in project_docs.get('documents', [])
+                   if d.get('docty') == 'Procurement Plan']
+        remaining[pid] = len(pp_docs)
+        for doc in pp_docs:
+            tasks.append((doc, pid, project.get('name', '')))
+
+    total_rows = 0
+    completed_projects = 0
+
+    def finish_project(pid):
+        nonlocal completed_projects
+        if status[pid]:
+            progress["processed_projects"].append(pid)
+        else:
+            failed_ids.append(pid)
+        completed_projects += 1
+        if completed_projects % checkpoint_every == 0:
+            save_progress(progress)
+            print(f"Progress: {completed_projects}/{len(projects_to_process)} "
+                  f"projects done - {total_rows} rows so far")
+
+    # Projects with no procurement plan are complete immediately (success).
+    for pid, count in remaining.items():
+        if count == 0:
+            finish_project(pid)
+
+    if not tasks:
+        save_progress(progress)
+        return total_rows
+
+    def handle(pid, rows, ok):
+        nonlocal total_rows
+        if rows:
+            append_to_csv(rows, csv_path)
+            total_rows += len(rows)
+        if not ok:
+            status[pid] = False
+        remaining[pid] -= 1
+        if remaining[pid] == 0:
+            finish_project(pid)
+
+    if executor is None:
+        # Serial fallback (used only if a process pool cannot be created).
+        for task in tasks:
+            pid, rows, ok = _extract_doc_task(task)
+            handle(pid, rows, ok)
+    else:
+        future_to_pid = {executor.submit(_extract_doc_task, t): t[1] for t in tasks}
+        for future in concurrent.futures.as_completed(future_to_pid):
+            submitted_pid = future_to_pid[future]
+            try:
+                pid, rows, ok = future.result()
+            except Exception as e:
+                print(f"Worker failed for project {submitted_pid}: {e}")
+                handle(submitted_pid, [], False)
+                continue
+            handle(pid, rows, ok)
+
+    save_progress(progress)
+    return total_rows
+
+
+def save_failed(failed_ids):
+    """Record projects that failed so they can be inspected or retried."""
     try:
-        project_docs = fetch_project_documents(project)
-        if not project_docs or not project_docs.get('documents'):
-            return project_id, []
-        
-        # Process only procurement plan documents
-        pp_docs = [doc for doc in project_docs['documents'] if doc['docty'] == 'Procurement Plan']
-        all_rows = []
-        
-        # Process PDF documents in parallel
-        with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
-            future_to_doc = {
-                executor.submit(process_pdf_document, doc, project_id, project_name, csv_path): doc
-                for doc in pp_docs
-            }
-            
-            for future in concurrent.futures.as_completed(future_to_doc):
-                rows = future.result()
-                if rows:
-                    all_rows.extend(rows)
-        
-        # Append all rows to CSV with lock to prevent race conditions
-        if all_rows:
-            with lock:
-                append_to_csv(all_rows, csv_path)
-                
-        return project_id, all_rows
-    
+        with open(FAILED_FILE, 'w') as f:
+            json.dump(sorted(set(failed_ids)), f, indent=2)
     except Exception as e:
-        print(f"Error processing project {project_id}: {str(e)}")
-        return project_id, []
+        print(f"Could not write {FAILED_FILE}: {e}")
 
-def process_batch(batch_projects, csv_path, progress):
-    """
-    Process a batch of projects in parallel.
-    """
-    import threading
-    lock = threading.Lock()
-    successful_projects = []
-    
-    with concurrent.futures.ThreadPoolExecutor(max_workers=BATCH_SIZE) as executor:
-        future_to_project = {
-            executor.submit(process_project, project, csv_path, lock): project
-            for project in batch_projects
-        }
-        
-        for future in concurrent.futures.as_completed(future_to_project):
-            project_id, rows = future.result()
-            successful_projects.append(project_id)
-            
-            # Update progress after each project
-            with lock:
-                progress["processed_projects"].append(project_id)
-                save_progress(progress)
-    
-    return successful_projects
 
-#new main function with faster processing
 def main():
     csv_path = setup_csv_file()
     progress = load_progress()
 
     setup_cache()  # Initialize cache directory
-    
+
     # Load projects and documents from cache
     if not os.path.exists(PROJECTS_FILE) or not os.path.exists(DOCUMENTS_FILE):
         print("Error: Cache files not found. Run unified_fetch.py first.")
-        return
-    
+        return 1
+
     with open(PROJECTS_FILE, 'r') as f:
         projects = json.load(f)
-    
+
     with open(DOCUMENTS_FILE, 'r') as f:
         all_documents = json.load(f)
-    
+
     print(f"Loaded {len(projects)} projects and documents for {len(all_documents)} projects from cache")
-    
-    # Filter out already processed projects
-    projects_to_process = [p for p in projects if p['id'] not in progress["processed_projects"]]
-    remaining_projects = len(projects_to_process)
-    print(f"Remaining projects to process: {remaining_projects}")
-    
+
+    already_done = set(progress["processed_projects"])
+    projects_to_process = [p for p in projects if p['id'] not in already_done]
+    print(f"Remaining projects to process: {len(projects_to_process)}")
+    print(f"Parsing with {PARSE_WORKERS} worker processes")
+
+    failed_ids = []
+    total_rows = 0
+    executor = None
+
     try:
-        # Process projects in batches
-        for i in range(0, len(projects_to_process), BATCH_SIZE):
-            batch = projects_to_process[i:i + BATCH_SIZE]
-            batch_num = i // BATCH_SIZE + 1
-            total_batches = (len(projects_to_process) + BATCH_SIZE - 1) // BATCH_SIZE
-            
-            print(f"\nProcessing batch {batch_num}/{total_batches} ({len(batch)} projects)")
-            
-            # Modify this part to use cached documents instead of fetching
-            for project in batch:
-                project_id = project['id']
-                project_docs = all_documents.get(project_id, {})
-                
-                if not project_docs:
-                    continue
-                
-                # Extract PP documents
-                pp_docs = [doc for doc in project_docs.get('documents', []) 
-                          if doc.get('docty') == 'Procurement Plan']
-                
-                all_rows = []
-                
-                # Process PDF documents in parallel
-                with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
-                    future_to_doc = {
-                        executor.submit(process_pdf_document, doc, project_id, project['name'], csv_path): doc
-                        for doc in pp_docs
-                    }
-                    
-                    for future in concurrent.futures.as_completed(future_to_doc):
-                        rows = future.result()
-                        if rows:
-                            all_rows.extend(rows)
-                
-                # Append all rows to CSV
-                if all_rows:
-                    append_to_csv(all_rows, csv_path)
-                
-                # Update progress
-                progress["processed_projects"].append(project_id)
-                save_progress(progress)
-            
-            print(f"Completed batch {batch_num}/{total_batches}")
-        
+        try:
+            # One pool for the whole run: process startup on Windows is costly,
+            # so it must not be paid per batch.
+            executor = concurrent.futures.ProcessPoolExecutor(max_workers=PARSE_WORKERS)
+        except Exception as e:
+            print(f"Could not start worker processes ({e}); falling back to serial parsing.")
+            executor = None
+
+        # Single barrier-free pass over every PDF (see process_all).
+        total_rows += process_all(
+            projects_to_process, all_documents, csv_path, progress, failed_ids, executor
+        )
+        print(f"\nMain pass complete - {total_rows} rows so far")
+
+        # Automatically retry anything that failed, before declaring the run
+        # complete. Most failures are transient network errors that succeed on
+        # a second attempt; whatever survives all rounds is a real problem
+        # (e.g. a 404 for a PDF the World Bank has removed).
+        by_id = {p['id']: p for p in projects_to_process}
+        for attempt in range(1, FINAL_RETRY_ROUNDS + 1):
+            still_failed = sorted(set(failed_ids))
+            if not still_failed:
+                break
+
+            retry_projects = [by_id[pid] for pid in still_failed if pid in by_id]
+            if not retry_projects:
+                break
+
+            print(f"\nRetry round {attempt}/{FINAL_RETRY_ROUNDS} for "
+                  f"{len(retry_projects)} failed project(s): {', '.join(still_failed[:10])}"
+                  + (" ..." if len(still_failed) > 10 else ""))
+            time.sleep(RETRY_BACKOFF * attempt)
+
+            # process_all re-populates failed_ids with whatever fails again.
+            failed_ids.clear()
+            recovered_rows = process_all(
+                retry_projects, all_documents, csv_path, progress, failed_ids, executor
+            )
+            total_rows += recovered_rows
+            recovered = len(retry_projects) - len(set(failed_ids))
+            print(f"Retry round {attempt}: recovered {recovered}/{len(retry_projects)} "
+                  f"project(s), +{recovered_rows} rows")
+
         print(f"\nExtraction complete. Results saved to {csv_path}")
-    
+
     except KeyboardInterrupt:
         print("\nProcess interrupted by user. Progress has been saved.")
         save_progress(progress)
+        save_failed(failed_ids)
+        return 1
     except Exception as e:
         print(f"\nAn error occurred: {str(e)}")
         save_progress(progress)
+        save_failed(failed_ids)
+        return 1
+    finally:
+        if executor is not None:
+            executor.shutdown(wait=True)
+
+    save_progress(progress)
+    if failed_ids:
+        save_failed(failed_ids)
+        print(f"WARNING: {len(set(failed_ids))} projects failed and were NOT marked processed. "
+              f"Re-run this script to retry them. See {FAILED_FILE}")
+    return 0
+
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

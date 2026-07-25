@@ -5,15 +5,58 @@ from operator import itemgetter
 from datetime import datetime
 from project_list_active_pipeline import fetch_worldbank_projects
 
+import http_client
+
+ROWS = 500  # page size for the documents endpoint
+
+# Document types we care about, in the order the rest of the pipeline expects.
+WANTED_DOC_TYPES = (
+    'Procurement Plan',
+    'Project Information Document',
+    'Project Appraisal Document',
+)
+
+_DATE_FORMATS = (
+    '%Y-%m-%dT%H:%M:%S',
+    '%Y-%m-%d',
+    '%m/%d/%Y',
+    '%d-%b-%Y',
+)
+
+
 def parse_date(date_str: str) -> datetime:
     """
-    Parse date string to datetime object.
-    Returns minimum datetime if date string is invalid.
+    Parse a document date to a naive datetime for comparison.
+
+    The API returns ISO-8601 stamps such as '2025-02-05T00:00:00Z'. The old
+    '%Y-%m-%d'-only parse failed on every one of those and returned
+    datetime.min, which silently disabled all "keep the latest document"
+    comparisons. Returns datetime.min only when the value is genuinely
+    unparseable.
     """
-    try:
-        return datetime.strptime(date_str, '%Y-%m-%d')
-    except (ValueError, TypeError):
+    if not date_str:
         return datetime.min
+
+    text = str(date_str).strip()
+    if not text:
+        return datetime.min
+
+    # Python's fromisoformat handles 'Z' only from 3.11; normalise for safety.
+    iso_text = text[:-1] + '+00:00' if text.endswith('Z') else text
+    try:
+        parsed = datetime.fromisoformat(iso_text)
+        # Drop tzinfo so naive and aware values stay comparable.
+        return parsed.replace(tzinfo=None)
+    except ValueError:
+        pass
+
+    for fmt in _DATE_FORMATS:
+        try:
+            return datetime.strptime(text, fmt).replace(tzinfo=None)
+        except ValueError:
+            continue
+
+    return datetime.min
 
 def fetch_project_documents(project: Dict[str, str], existing_docs: List[Dict] = None) -> Dict[str, str]:
     """
@@ -29,15 +72,15 @@ def fetch_project_documents(project: Dict[str, str], existing_docs: List[Dict] =
         'format': 'json',
         'includepublicdocs': 1,
         'fl': 'docna,lang,docty,repnb,docdt,doc_authr,available_in,display_title,pdfurl',
-        'rows': 500,
+        'rows': ROWS,
         'proid': project['id'],
         'apilang': 'en',
         'fct': 'countryname'
     }
-    
-    all_documents = []
+
     offset = 0
-    
+    total_results = None
+
     # Create a dictionary of existing documents with their dates
     existing_doc_dates = {}
     if existing_docs:
@@ -46,60 +89,63 @@ def fetch_project_documents(project: Dict[str, str], existing_docs: List[Dict] =
             doc_date = parse_date(doc['docdt'])
             if doc_type not in existing_doc_dates or doc_date > parse_date(existing_doc_dates[doc_type]['docdt']):
                 existing_doc_dates[doc_type] = doc
-    
+
     while True:
-        params['os'] = offset
-        try:
-            response = requests.get(base_url, params=params)
-            response.raise_for_status()
-            data = response.json()
-            
-            documents = data.get('documents', {})
-            if not documents:
-                break
-            
-            for doc_id, doc_data in documents.items():
-                if isinstance(doc_data, dict) and doc_data.get('docty') in [
-                    'Procurement Plan',
-                    'Project Information Document',
-                    'Project Appraisal Document'
-                ]:
-                    doc_info = {
-                        'id': doc_id,
-                        'display_title': ' '.join(doc_data.get('display_title', '')
-                                                .strip()
-                                                .replace('\n', ' ')
-                                                .replace('\r', ' ')
-                                                .replace('- ', '-')
-                                                .replace(' -', '-')
-                                                .split()),
-                        'pdfurl': doc_data.get('pdfurl', ''),
-                        'docty': doc_data.get('docty'),
-                        'docdt': doc_data.get('docdt', '')
-                    }
-                    
-                    # Compare with existing document of the same type
-                    doc_type = doc_info['docty']
-                    new_date = parse_date(doc_info['docdt'])
-                    
-                    if doc_type in existing_doc_dates:
-                        existing_date = parse_date(existing_doc_dates[doc_type]['docdt'])
-                        if new_date > existing_date:
-                            # Replace existing document with new one
-                            existing_doc_dates[doc_type] = doc_info
-                    else:
-                        # Add new document type
-                        existing_doc_dates[doc_type] = doc_info
-                    
-                    all_documents.append(doc_info)
-            
-            offset += len(documents)
-            total_results = int(data.get('total', '0'))
-            if offset >= total_results:
-                break
-                
-        except requests.exceptions.RequestException as e:
-            print(f"Error fetching documents for project {project['id']}: {e}")
+        page_params = dict(params, os=offset)
+        # Let a failure propagate: the caller records the project as failed and
+        # retries it, instead of quietly keeping a half-fetched document list.
+        data = http_client.get_json(
+            base_url,
+            params=page_params,
+            context=f"documents for {project['id']} offset={offset}",
+        )
+
+        documents = data.get('documents', {})
+        if not documents:
+            break
+
+        for doc_id, doc_data in documents.items():
+            # The response embeds a 'facets' entry alongside the documents;
+            # skipping non-dict values keeps it out of the results.
+            if not isinstance(doc_data, dict):
+                continue
+            if doc_data.get('docty') not in WANTED_DOC_TYPES:
+                continue
+
+            doc_info = {
+                'id': doc_id,
+                'display_title': ' '.join(doc_data.get('display_title', '')
+                                        .strip()
+                                        .replace('\n', ' ')
+                                        .replace('\r', ' ')
+                                        .replace('- ', '-')
+                                        .replace(' -', '-')
+                                        .split()),
+                'pdfurl': doc_data.get('pdfurl', ''),
+                'docty': doc_data.get('docty'),
+                'docdt': doc_data.get('docdt', '')
+            }
+
+            # Keep only the most recent document of each type.
+            doc_type = doc_info['docty']
+            new_date = parse_date(doc_info['docdt'])
+
+            if doc_type in existing_doc_dates:
+                existing_date = parse_date(existing_doc_dates[doc_type]['docdt'])
+                if new_date > existing_date:
+                    # Replace existing document with new one
+                    existing_doc_dates[doc_type] = doc_info
+            else:
+                # Add new document type
+                existing_doc_dates[doc_type] = doc_info
+
+        if total_results is None:
+            total_results = int(data.get('total', '0') or 0)
+
+        # Advance by the page size. 'documents' also contains a 'facets' entry,
+        # so len(documents) overshoots by one per page and skips records.
+        offset += ROWS
+        if not total_results or offset >= total_results:
             break
 
     # Get the latest documents (either existing or new)

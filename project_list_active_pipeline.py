@@ -1,57 +1,94 @@
 import requests
 from typing import Dict, List
 
+import http_client
+
+BASE_URL = "https://search.worldbank.org/api/v3/projects"
+ROWS = 500  # page size; larger pages mean far fewer requests
+
+
+def _collect(projects: Dict, status_filters: List[str], out: List[Dict[str, str]]) -> None:
+    """Append matching projects from one API page to `out`."""
+    for proj_id, project_data in projects.items():
+        # The API mixes a 'facets' entry in alongside the project records.
+        if not isinstance(project_data, dict):
+            continue
+        project_status = project_data.get('status')
+        project_name = project_data.get('project_name', 'N/A')
+        if project_status in status_filters:
+            out.append({
+                'id': proj_id,
+                'name': project_name,
+                'status': project_status
+            })
+
+
+def _paginate(params: Dict, status_filters: List[str]) -> List[Dict[str, str]]:
+    """
+    Page through the projects endpoint, collecting matching projects.
+
+    Raises http_client.FetchError if a page cannot be retrieved after retries,
+    so an API outage aborts the run instead of silently returning a partial
+    project list.
+    """
+    all_projects: List[Dict[str, str]] = []
+    offset = 0
+    total_results = None
+
+    while True:
+        params = dict(params, os=offset)
+        data = http_client.get_json(
+            BASE_URL, params=params, context=f"projects offset={offset}"
+        )
+
+        projects = data.get('projects', {})
+        if not projects:
+            break
+
+        _collect(projects, status_filters, all_projects)
+
+        if total_results is None:
+            total_results = int(data.get('total', '0') or 0)
+
+        # Advance by the requested page size, never by len(projects): the
+        # response may carry extra non-project entries which would skew it.
+        offset += int(params['rows'])
+        if not total_results or offset >= total_results:
+            break
+
+    return all_projects
+
+
 def fetch_worldbank_projects(status_filters: List[str] = ['Pipeline', 'Active']) -> List[Dict[str, str]]:
     """
     Fetch project details from World Bank API with specified status filters.
+
+    Filtering is pushed to the server via status_exact, so only the ~2.8k
+    matching projects are paged through instead of the full ~28k catalogue.
+    Results are still checked against status_filters locally, so the returned
+    records are identical to the previous client-side-filter behaviour.
     """
     print("fetching project details...")
-    base_url = "https://search.worldbank.org/api/v3/projects"
-    params = {
-        'format': 'json',
-        'rows': 500,
-        'fl': 'id,project_name,status',
-        'apilang': 'en'
-    }
-    
-    all_projects = []
-    offset = 0
-    
-    while True:
-        params['os'] = offset
-        try:
-            response = requests.get(base_url, params=params)
-            response.raise_for_status()
-            data = response.json()
-            projects = data.get('projects', {})
-            
-            if not projects:
-                break
-            
-            for proj_id, project_data in projects.items():
-                if isinstance(project_data, dict):
-                    project_status = project_data.get('status')
-                    project_name = project_data.get('project_name', 'N/A')
-                    if project_status in status_filters:
-                        all_projects.append({
-                            'id': proj_id,
-                            'name': project_name,
-                            'status': project_status
-                        })
-            
-            offset += len(projects)
-            total_results = int(data.get('total', '0'))
-            if offset >= total_results:
-                break
-                
-        except requests.exceptions.RequestException as e:
-            print(f"Error fetching projects: {e}")
-            break
-        except Exception as e:
-            print(f"Unexpected error: {e}")
-            break
 
-    print(f"\nfetched successfully...")      
+    base_params = {
+        'format': 'json',
+        'rows': ROWS,
+        'fl': 'id,project_name,status',
+        'apilang': 'en',
+    }
+
+    # Preferred path: let the API do the filtering.
+    server_filtered = dict(base_params, status_exact='^'.join(status_filters))
+    all_projects = _paginate(server_filtered, status_filters)
+
+    # Safety net: if the server-side filter ever stops working (API change),
+    # fall back to paging everything and filtering locally rather than
+    # returning an empty list.
+    if not all_projects:
+        print("status_exact filter returned nothing - falling back to full scan...")
+        all_projects = _paginate(base_params, status_filters)
+
+    print(f"\nfetched successfully... ({len(all_projects)} projects)")
     return all_projects
 
 def get_batches(data: List[Dict[str, str]], batch_size: int) -> List[List[Dict[str, str]]]:

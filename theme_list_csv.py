@@ -2,16 +2,31 @@ import requests
 import csv
 import json
 import os
+import sys
 import time
 from typing import Dict, List, Any, Optional
 from datetime import datetime
-from run_worldbank_pipeline import get_output_directory
+from run_worldbank_pipeline import get_output_directory, get_run_date, progress_file
+
+import http_client
+
+# Page size for the projects endpoint. The old value of 20 meant ~140 requests
+# for the same data this fetches in ~6.
+BATCH_SIZE = 500
+REQUEST_DELAY = 0.2  # small courtesy delay between pages
+
+
+def _checkpoint_path() -> str:
+    """Run-dated checkpoint, so it always matches the dated CSV it feeds."""
+    return progress_file("theme_data_checkpoint")
+
 
 def load_checkpoint() -> int:
     """Load the last saved checkpoint if it exists"""
-    if os.path.exists('theme_data_checkpoint.json'):
+    path = _checkpoint_path()
+    if os.path.exists(path):
         try:
-            with open('theme_data_checkpoint.json', 'r') as f:
+            with open(path, 'r') as f:
                 checkpoint = json.load(f)
                 return checkpoint.get('next_offset', 0)
         except Exception as e:
@@ -21,7 +36,7 @@ def load_checkpoint() -> int:
 def save_checkpoint(next_offset: int) -> None:
     """Save current progress to checkpoint file"""
     try:
-        with open('theme_data_checkpoint.json', 'w') as f:
+        with open(_checkpoint_path(), 'w') as f:
             json.dump({
                 'next_offset': next_offset,
                 'timestamp': datetime.now().isoformat()
@@ -101,19 +116,18 @@ def flatten_theme_structure(theme_list: List[Dict]) -> List[Dict]:
     return flattened_themes
 
 def process_and_write_theme_data(status_filters: List[str] = ['Pipeline', 'Active'],
-                              batch_size: int = 20,
+                              batch_size: int = BATCH_SIZE,
                               max_retries: int = 3,
                               retry_delay: int = 5,
-                              output_file: str = None) -> None:
+                              output_file: str = None) -> int:
     """
     Fetch project details with theme_list from World Bank API and write to CSV simultaneously.
     Implements checkpoint saving and retries for robustness.
     """
     # Generate filename with date if none provided
     if output_file is None:
-        current_date = datetime.now().strftime("%d%m%Y")
         output_dir = get_output_directory()
-        output_file = os.path.join(output_dir, f"worldbank_themes_{current_date}.csv")
+        output_file = os.path.join(output_dir, f"worldbank_themes_{get_run_date()}.csv")
         
     print(f"Fetching project details with theme information and writing to {output_file}...")
     base_url = "https://search.worldbank.org/api/v3/projects"
@@ -158,22 +172,25 @@ def process_and_write_theme_data(status_filters: List[str] = ['Pipeline', 'Activ
             params['os'] = offset
             success = False
             retry_count = 0
-            
+            projects = {}
+
             while not success and retry_count < max_retries:
                 try:
                     print(f"Fetching batch at offset {offset}...")
-                    response = requests.get(base_url, params=params)
-                    response.raise_for_status()
-                    data = response.json()
+                    # http_client already retries transient 5xx/429 and network
+                    # errors with backoff; this outer loop is a final safety net.
+                    data = http_client.get_json(
+                        base_url, params=params, context=f"themes offset={offset}"
+                    )
                     projects = data.get('projects', {})
                     success = True
-                    
+
                     # Update total results count
                     if 'total' in data:
                         total_results = int(data['total'])
                         print(f"Total projects to process: {total_results}")
-                        
-                except (requests.exceptions.RequestException, json.JSONDecodeError) as e:
+
+                except Exception as e:
                     retry_count += 1
                     print(f"Error on attempt {retry_count}/{max_retries}: {e}")
                     if retry_count < max_retries:
@@ -183,8 +200,8 @@ def process_and_write_theme_data(status_filters: List[str] = ['Pipeline', 'Activ
                         print("Max retries reached. Saving progress and exiting.")
                         save_checkpoint(offset)
                         csvfile.close()
-                        return
-            
+                        return 1
+
             if not projects:
                 print("No more projects found or empty response.")
                 break
@@ -250,29 +267,35 @@ def process_and_write_theme_data(status_filters: List[str] = ['Pipeline', 'Activ
             
             print(f"Wrote {batch_rows_written} rows for {len(projects)} projects in this batch")
             total_rows_written += batch_rows_written
-            
-            # Update offset and save checkpoint
-            offset += len(projects)
+
+            # Advance by the requested page size rather than the number of
+            # entries returned, which can include non-project extras.
+            offset += batch_size
             save_checkpoint(offset)
-            
-            # Optional: Add a small delay to be kind to the API
-            time.sleep(1)
-                
+
+            # Small courtesy delay between pages
+            time.sleep(REQUEST_DELAY)
+
     except Exception as e:
         print(f"Unexpected error: {e}")
         save_checkpoint(offset)
+        return 1
     finally:
         csvfile.close()
-        
+
     print(f"Process completed. Wrote {total_rows_written} rows for {projects_processed} projects to {output_file}")
-    print(f"Progress: {offset}/{total_results} projects processed ({(offset/total_results*100):.1f}%)")
+    if total_results and total_results != float('inf'):
+        pct = min(offset, total_results) / total_results * 100
+        print(f"Progress: {min(offset, total_results)}/{total_results} projects processed ({pct:.1f}%)")
+    return 0
 
 if __name__ == "__main__":
     print("Starting World Bank theme data extraction...")
     start_time = time.time()
-    
+
     # Process data and write directly to CSV
-    process_and_write_theme_data(['Active', 'Pipeline'])
-        
+    exit_code = process_and_write_theme_data(['Active', 'Pipeline'])
+
     elapsed_time = time.time() - start_time
     print(f"Script completed in {elapsed_time:.2f} seconds")
+    sys.exit(exit_code)

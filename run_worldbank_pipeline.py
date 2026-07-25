@@ -4,17 +4,38 @@ import subprocess
 import sys
 from datetime import datetime
 
+RUN_DATE_ENV = "WORLDBANK_RUN_DATE"
+
+
+def get_run_date():
+    """
+    The single source of truth for this run's date stamp (DDMMYYYY).
+
+    Read from the WORLDBANK_RUN_DATE environment variable when set, so every
+    step of one pipeline run agrees even if the run crosses midnight, and so a
+    run can be repeated for a specific date.
+    """
+    stamp = os.environ.get(RUN_DATE_ENV)
+    if stamp:
+        return stamp
+    stamp = datetime.now().strftime("%d%m%Y")
+    os.environ[RUN_DATE_ENV] = stamp
+    return stamp
+
+
 def run_script(script_name):
     """Run a script and return its exit code"""
     print(f"\n{'='*80}")
     print(f"Running {script_name}...")
     print(f"{'='*80}\n")
-    
+
     start_time = time.time()
-    
+
     # Use the same Python interpreter that's running this script
     # This ensures consistent environment access
-    result = subprocess.run([sys.executable, script_name], check=False)
+    env = os.environ.copy()
+    env[RUN_DATE_ENV] = get_run_date()
+    result = subprocess.run([sys.executable, script_name], check=False, env=env)
     
     elapsed = time.time() - start_time
     
@@ -30,15 +51,25 @@ def get_output_directory():
     Create and return the path to the dated output directory.
     The directory will be named with the current date in DDMMYYYY format.
     """
-    current_date = datetime.now().strftime("%d%m%Y")
-    output_dir = current_date
-    
+    output_dir = get_run_date()
+
     # Create the directory if it doesn't exist
     if not os.path.exists(output_dir):
-        os.makedirs(output_dir)
+        os.makedirs(output_dir, exist_ok=True)
         print(f"Created output directory: {output_dir}")
-        
+
     return output_dir
+
+
+def progress_file(basename, extension="json"):
+    """
+    Build a run-dated progress/checkpoint filename.
+
+    Progress files must carry the same date stamp as the CSV they feed, so a
+    run on a new day starts clean instead of skipping every project that a
+    previous day already recorded.
+    """
+    return f"{basename}_{get_run_date()}.{extension}"
 
 def main():
     """Run the entire pipeline"""
